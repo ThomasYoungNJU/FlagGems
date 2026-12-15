@@ -19,6 +19,9 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language import BlockedLayout, SliceLayout
 
 from flag_gems.ops.copy import copy_ as default_copy_
 from flag_gems.runtime import torch_device_fn
@@ -94,8 +97,12 @@ def _fp32_to_bf16_vec_kernel(
         b0, b1 = tl.split(tl.reshape(raw, (BLOCK_PAIRS, 2)))
         r0 = 0x7FFF + ((b0 >> 16) & 1)
         r1 = 0x7FFF + ((b1 >> 16) & 1)
-        q0 = tl.where((b0 & 0x7FFFFFFF) > 0x7F800000, (b0 >> 16) | 0x0040, (b0 + r0) >> 16)
-        q1 = tl.where((b1 & 0x7FFFFFFF) > 0x7F800000, (b1 >> 16) | 0x0040, (b1 + r1) >> 16)
+        q0 = tl.where(
+            (b0 & 0x7FFFFFFF) > 0x7F800000, (b0 >> 16) | 0x0040, (b0 + r0) >> 16
+        )
+        q1 = tl.where(
+            (b1 & 0x7FFFFFFF) > 0x7F800000, (b1 >> 16) | 0x0040, (b1 + r1) >> 16
+        )
         packed = (q0 & 0xFFFF) | ((q1 & 0xFFFF) << 16)
         p = base + tl.arange(0, BLOCK_PAIRS)
         tl.multiple_of(p, 4)
@@ -107,8 +114,12 @@ def _fp32_to_bf16_vec_kernel(
         b0, b1 = tl.split(tl.reshape(raw, (BLOCK_PAIRS, 2)))
         r0 = 0x7FFF + ((b0 >> 16) & 1)
         r1 = 0x7FFF + ((b1 >> 16) & 1)
-        q0 = tl.where((b0 & 0x7FFFFFFF) > 0x7F800000, (b0 >> 16) | 0x0040, (b0 + r0) >> 16)
-        q1 = tl.where((b1 & 0x7FFFFFFF) > 0x7F800000, (b1 >> 16) | 0x0040, (b1 + r1) >> 16)
+        q0 = tl.where(
+            (b0 & 0x7FFFFFFF) > 0x7F800000, (b0 >> 16) | 0x0040, (b0 + r0) >> 16
+        )
+        q1 = tl.where(
+            (b1 & 0x7FFFFFFF) > 0x7F800000, (b1 >> 16) | 0x0040, (b1 + r1) >> 16
+        )
         packed = (q0 & 0xFFFF) | ((q1 & 0xFFFF) << 16)
         p = base + tl.arange(0, BLOCK_PAIRS)
         tl.store(dst_u32_ptr + p, packed, mask=(p < n_pairs))
@@ -262,6 +273,210 @@ def _pick_tier_block_warps(n_elements: int, elem_bytes: int):
     return 4096, 8
 
 
+@triton.jit
+def copy_hygon_linear(
+    src,
+    dst,
+    n,
+    HEIGHT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    PLANE_STRIDE: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    MASK_TAIL: tl.constexpr,
+    LOAD_CACHE: tl.constexpr,
+    STORE_CACHE: tl.constexpr,
+    STATIC_SIZE: tl.constexpr,
+):
+    if STATIC_SIZE:
+        n = STATIC_SIZE
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    if HEIGHT == 1 and WIDTH == 1:
+        j = i * PLANE_STRIDE
+    else:
+        plane_size: tl.constexpr = HEIGHT * WIDTH
+        inner = i % plane_size
+        j = (
+            (i // plane_size) * PLANE_STRIDE
+            + (inner // WIDTH) * ROW_STRIDE
+            + inner % WIDTH
+        )
+
+    if PLANE_STRIDE == 1 and MASK_TAIL:
+        # The full tiles stay vectorized even when the last tile is partial.
+        if tl.program_id(0) < n // BLOCK:
+            value = tl.load(src + i, cache_modifier=LOAD_CACHE)
+            tl.store(dst + i, value, cache_modifier=STORE_CACHE)
+        else:
+            valid = i < n
+            value = tl.load(src + i, valid, other=0, cache_modifier=LOAD_CACHE)
+            tl.store(dst + i, value, valid, cache_modifier=STORE_CACHE)
+    elif MASK_TAIL:
+        valid = i < n
+        value = tl.load(src + i, valid, other=0, cache_modifier=LOAD_CACHE)
+        tl.store(dst + j, value, valid, cache_modifier=STORE_CACHE)
+    else:
+        value = tl.load(src + i, cache_modifier=LOAD_CACHE)
+        tl.store(dst + j, value, cache_modifier=STORE_CACHE)
+
+
+@triton.jit
+def copy_hygon_rows(
+    src,
+    dst,
+    rows,
+    HEIGHT: tl.constexpr,
+    WIDTH: tl.constexpr,
+    PLANE_STRIDE: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    TILE_ROWS: tl.constexpr,
+    TILE_COLS: tl.constexpr,
+):
+    row = tl.program_id(0) * TILE_ROWS + tl.arange(0, TILE_ROWS)
+    col = tl.arange(0, TILE_COLS)
+    valid = (row[:, None] < rows) & (col[None, :] < WIDTH)
+    src_row = row * WIDTH
+    dst_row = (row // HEIGHT) * PLANE_STRIDE + (row % HEIGHT) * ROW_STRIDE
+    value = tl.load(src + src_row[:, None] + col[None, :], valid, other=0)
+    tl.store(dst + dst_row[:, None] + col[None, :], value, valid, cache_modifier=".cs")
+
+
+@gluon.jit
+def copy_hygon_patches(
+    src,
+    dst,
+    planes,
+    HEIGHT: gl.constexpr,
+    WIDTH: gl.constexpr,
+    PLANE_STRIDE: gl.constexpr,
+    ROW_STRIDE: gl.constexpr,
+    TILE_PLANES: gl.constexpr,
+    TILE_ELEMENTS: gl.constexpr,
+):
+    # Split each 64-lane wavefront across two independent patches.
+    layout: gl.constexpr = BlockedLayout([1, 1], [2, 32], [4, 1], [1, 0])
+    plane = gl.program_id(0) * TILE_PLANES + gl.arange(
+        0, TILE_PLANES, layout=gl.constexpr(SliceLayout(1, layout))
+    )
+    inner = gl.arange(0, TILE_ELEMENTS, layout=gl.constexpr(SliceLayout(0, layout)))
+    valid = (plane[:, None] < planes) & (inner[None, :] < HEIGHT * WIDTH)
+    read = plane[:, None] * (HEIGHT * WIDTH) + inner[None, :]
+    write = (
+        plane[:, None] * PLANE_STRIDE
+        + (inner[None, :] // WIDTH) * ROW_STRIDE
+        + inner[None, :] % WIDTH
+    )
+    value = gl.load(src + read, valid, other=0)
+    gl.store(dst + write, value, valid, cache_modifier=".cs")
+
+
+def _destination_layout(dst: torch.Tensor):
+    """Describe non-overlapping planes with unit-stride rows, or a strided vector."""
+    if dst.is_contiguous():
+        return 1, 1, 1, 1
+
+    dims = [(size, stride) for size, stride in zip(dst.shape, dst.stride()) if size > 1]
+    if any(stride <= 0 for _, stride in dims):
+        return None
+    if sum((size - 1) * stride for size, stride in dims) >= 2**31:
+        return None
+
+    if len(dims) == 1:
+        return 1, 1, dims[0][1], 1
+
+    if len(dims) == 2 and dims[1][1] == 1:
+        _, row_stride = dims[0]
+        width, _ = dims[1]
+        if row_stride >= width:
+            return 1, width, row_stride, width
+
+    if len(dims) == 3 and dims[2][1] == 1:
+        _, plane_stride = dims[0]
+        height, row_stride = dims[1]
+        width, _ = dims[2]
+        if row_stride >= width and plane_stride >= (height - 1) * row_stride + width:
+            return height, width, plane_stride, row_stride
+
+    return None
+
+
+def _launch_copy(dst, src, n, height, width, plane_stride, row_stride):
+    # Small copies use one element per lane. Tiled rows preserve coalescing
+    # across short patches, and streaming stores help for larger strided spans.
+    if height == width == 9 and 2**17 <= n < 2**20:
+        planes = n // (height * width)
+        copy_hygon_patches[(triton.cdiv(planes, 8),)](
+            src,
+            dst,
+            planes,
+            height,
+            width,
+            plane_stride,
+            row_stride,
+            8,
+            triton.next_power_of_2(height * width),
+            num_warps=4,
+        )
+        return
+
+    if n >= 2**17 and height > 1 and 4 < width < 8 and (n < 2**20 or width == 7):
+        cols = triton.next_power_of_2(width)
+        tile_rows = 512 // cols
+        rows = n // width
+        copy_hygon_rows[(triton.cdiv(rows, tile_rows),)](
+            src,
+            dst,
+            rows,
+            height,
+            width,
+            plane_stride,
+            row_stride,
+            tile_rows,
+            cols,
+            num_warps=4,
+        )
+        return
+
+    store_cache = ".cs" if n >= 2**16 and (plane_stride != 1 or n >= 2**20) else ""
+    sparse_vector = height == width == 1 and (plane_stride == 3 or plane_stride >= 256)
+    # Medium 3x3 patches benefit from larger workgroups and a static tail.
+    medium_patch = height == width == 3 and 2**17 <= n < 2**19
+    bypass_l1 = medium_patch or (sparse_vector and 2**16 <= n < 2**19)
+    load_cache = ".cg" if bypass_l1 else ""
+    if n <= 128 or (dst.dtype == torch.int64 and plane_stride > 1 and n < 2**13):
+        block, warps = 64, 1
+    elif n < 2**16:
+        block, warps = 128, 2
+    elif medium_patch or (height == 1 and width >= 64):
+        block, warps = 1024, 4
+    elif plane_stride == 1:
+        block, warps = (
+            (512, 4) if dst.dtype == torch.int64 and n >= 2**20 else (1024, 4)
+        )
+    elif width == 1 and 32 <= plane_stride < 128:
+        block, warps = (64, 1) if n < 2**19 else (128, 2)
+    elif height > 1 and width <= 3 and n >= 2**19:
+        block, warps = 128, 2
+    else:
+        block, warps = (512, 4) if height > 1 and width >= 7 else (256, 4)
+
+    copy_hygon_linear[(triton.cdiv(n, block),)](
+        src,
+        dst,
+        n,
+        height,
+        width,
+        plane_stride,
+        row_stride,
+        block,
+        n % block != 0,
+        load_cache,
+        store_cache,
+        n if medium_patch else 0,
+        num_warps=warps,
+    )
+
+
 def _can_use_fast_hygon(dst: torch.Tensor, src: torch.Tensor) -> bool:
     if not isinstance(src, torch.Tensor):
         return False
@@ -286,7 +501,7 @@ def _can_use_fast_hygon(dst: torch.Tensor, src: torch.Tensor) -> bool:
     # Float -> narrow int requires PyTorch int32-intermediate saturation semantics.
     if src.dtype.is_floating_point and dst.dtype in _NARROW_INT_DTYPES:
         return False
-    if src.shape != dst.shape or not dst.is_contiguous():
+    if src.shape != dst.shape:
         return False
     n = dst.numel()
     if n == 0 or n > _FLAT_MAX_ELEMS:
@@ -323,6 +538,23 @@ def copy_(dst: torch.Tensor, src: torch.Tensor, non_blocking: bool = False):
 
     logger.debug("GEMS_HYGON COPY_")
     n = dst.numel()
+    # A dense source can be read linearly even when the destination
+    # contains gaps between rows or planes.
+    if (
+        src.dtype == dst.dtype
+        and dst.dtype in (torch.float32, torch.int64)
+        and src.is_contiguous()
+    ):
+        layout = _destination_layout(dst)
+        if layout is not None:
+            _launch_on_device(
+                dst.device.index, lambda: _launch_copy(dst, src, n, *layout)
+            )
+            return dst
+
+    if not dst.is_contiguous():
+        return default_copy_(dst, src, non_blocking=non_blocking)
+
     to_bool = dst.dtype == torch.bool and src.dtype != torch.bool
     elem_bytes = src.element_size() + dst.element_size()
     device_index = dst.device.index
