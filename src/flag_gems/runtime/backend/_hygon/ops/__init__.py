@@ -215,6 +215,7 @@ from .block_diag import block_diag
 from .bmm_specialized import bmm, bmm_out
 from .bmm_w8a8 import bmm_w8a8
 from .bmm_w8a8_fp8 import bmm_w8a8_fp8
+from .cat import cat
 from .cholesky_inverse import cholesky_inverse
 from .cholesky_solve import cholesky_solve, cholesky_solve_out
 from .clamp import clamp, clamp_, clamp_min, clamp_min_, clamp_tensor, clamp_tensor_
@@ -387,6 +388,7 @@ from .searchsorted import (
     searchsorted_scalar_out,
 )
 from .silu import silu, silu_, silu_backward
+from .softmax import softmax
 from .softplus_backward import softplus_backward as softplus_backward
 from .softshrink_backward import softshrink_backward
 from .sort import sort, sort_stable
@@ -613,6 +615,7 @@ __all__ = [
     "bmm_out",
     "bmm_w8a8",
     "bmm_w8a8_fp8",
+    "cat",
     "cholesky_inverse",
     "cholesky_solve",
     "cholesky_solve_out",
@@ -805,6 +808,7 @@ __all__ = [
     "silu",
     "silu_",
     "silu_backward",
+    "softmax",
     "softplus_backward",
     "softshrink_backward",
     "sort",
