@@ -13,6 +13,10 @@ from ..arch import get_hygon_arch, is_hygon_mmac_arch
 from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
 from .addmm.addmm import _validate_addmm_shapes
+from .addmm.fp32_specialized import (
+    try_launch_aligned_tf32_addmm,
+    use_fp32_row_vector,
+)
 from .addmm.precision import use_precise_vector
 
 
@@ -969,6 +973,27 @@ def _launch(bias, a, b, out, alpha, beta):
 
         # 4. Wide-K row-vector (M=1, K>=256) or N=1 large-K fallback
         if a.dtype == torch.float32 and ((m == 1 and k >= 256) or (n == 1 and k >= 4096)):
+            if use_fp32_row_vector(bias, a, b, out, alpha, beta):
+                _gemv[(triton.cdiv(n, 4),)](
+                    a,
+                    b,
+                    bias,
+                    out,
+                    m,
+                    n,
+                    k,
+                    *a.stride(),
+                    *b.stride(),
+                    *bias_view.stride(),
+                    *out.stride(),
+                    ALPHA=alpha,
+                    BETA=beta,
+                    BO=4,
+                    RK=1024,
+                    num_warps=4,
+                )
+                return out
+
             bo = 1 if m == 1 else 4
             rk = min(triton.next_power_of_2(k), 4096)
             parts = triton.cdiv(k, rk)
@@ -1059,6 +1084,9 @@ def _launch(bias, a, b, out, alpha, beta):
             and k >= 16
             and is_hygon_mmac_arch()
         ):
+            if try_launch_aligned_tf32_addmm(bias, a, b, out, alpha, beta):
+                return out
+
             bm_sk = 32
             bn_sk = 32 if n <= 64 else 64
             tiles_sk = triton.cdiv(m, bm_sk) * triton.cdiv(n, bn_sk)

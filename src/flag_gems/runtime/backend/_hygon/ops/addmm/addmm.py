@@ -27,6 +27,7 @@ from flag_gems.utils.libentry import LibTunerRunMode
 from ..bmm.bmm import check_out_autograd, copy_tensor
 from ..bmm.gemm import launch_compact_gemm
 from ..bmm.splitk import launch_small_splitk, small_splitk_count
+from .fp32_specialized import try_launch_k1_addmm
 from .kernels import (
     _transpose_addmm_b,
     addmm_column_kernel,
@@ -144,6 +145,9 @@ def _launch_addmm_generic(bias, mat1, mat2, out, *, beta=1, alpha=1):
             _is_col_major(mat2),
             _is_col_major(bias),
         )
+
+    if try_launch_k1_addmm(bias, mat1, mat2, out, alpha, beta):
+        return out
 
     kernel = _select_addmm_kernel(bias, mat1, mat2)
     if not mat1.is_contiguous():
