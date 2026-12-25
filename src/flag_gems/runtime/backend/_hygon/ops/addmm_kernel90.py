@@ -13,10 +13,7 @@ from ..arch import get_hygon_arch, is_hygon_mmac_arch
 from .addmm import addmm as _upstream_addmm
 from .addmm import addmm_out as _upstream_addmm_out
 from .addmm.addmm import _validate_addmm_shapes
-from .addmm.fp32_specialized import (
-    try_launch_aligned_tf32_addmm,
-    use_fp32_row_vector,
-)
+from .addmm.fp32_specialized import try_launch_aligned_tf32_addmm, use_fp32_row_vector
 from .addmm.precision import use_precise_vector
 
 
@@ -95,7 +92,9 @@ def _bf16_mmac_addmm(
         else:
             bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
             bias = tl.load(
-                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                Bias
+                + offs_m[:, None].to(tl.int64) * IM
+                + offs_n[None, :].to(tl.int64) * IN,
                 mask=bias_mask,
                 other=0.0,
             ).to(tl.float32)
@@ -170,7 +169,9 @@ def _try_bw1100_bf16(bias, a, b, out, alpha, beta):
         or bias.stride() != (1,)
         or alpha != 1
         or beta != 1
-        or any(x.storage_offset() or x.is_neg() or x._is_zerotensor() for x in (a, b, bias))
+        or any(
+            x.storage_offset() or x.is_neg() or x._is_zerotensor() for x in (a, b, bias)
+        )
     ):
         return False
     with torch_device_fn.device(a.device):
@@ -210,14 +211,30 @@ def _try_bw1100_bf16(bias, a, b, out, alpha, beta):
 @libentry()
 @libtuner(
     configs=[
-        triton.Config({"BM": 64, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 64, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 128, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 128, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=8, num_stages=2),
-        triton.Config({"BM": 64, "BN": 128, "BK": 32, "GROUP": 4}, num_warps=8, num_stages=2),
-        triton.Config({"BM": 32, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 64, "BN": 32, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 32, "BN": 32, "BK": 32, "GROUP": 4}, num_warps=4, num_stages=2),
+        triton.Config(
+            {"BM": 64, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 128, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 128, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=8, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 128, "BK": 32, "GROUP": 4}, num_warps=8, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 32, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 32, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 32, "BN": 32, "BK": 32, "GROUP": 4}, num_warps=4, num_stages=2
+        ),
     ],
     key=["M", "N", "K", "AK", "BK_S"],
     strategy=["align32", "align32", "align32", "align32", "align32"],
@@ -303,7 +320,9 @@ def _fp32_mmac_addmm(
         else:
             bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
             bias = tl.load(
-                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                Bias
+                + offs_m[:, None].to(tl.int64) * IM
+                + offs_n[None, :].to(tl.int64) * IN,
                 mask=bias_mask,
                 other=0.0,
             )
@@ -319,17 +338,39 @@ def _fp32_mmac_addmm(
 @libentry()
 @libtuner(
     configs=[
-        triton.Config({"BM": 64, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 32, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 64, "BN": 32, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 64, "BN": 128, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 128, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 32, "BN": 32, "BK": 16, "GROUP": 4}, num_warps=2, num_stages=2),
-        triton.Config({"BM": 64, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 32, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 64, "BN": 32, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 32, "BN": 32, "BK": 32, "GROUP": 4}, num_warps=4, num_stages=2),
-        triton.Config({"BM": 64, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2),
+        triton.Config(
+            {"BM": 64, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 32, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 32, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 128, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 128, "BN": 64, "BK": 16, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 32, "BN": 32, "BK": 16, "GROUP": 4}, num_warps=2, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 32, "BN": 64, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 32, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 32, "BN": 32, "BK": 32, "GROUP": 4}, num_warps=4, num_stages=2
+        ),
+        triton.Config(
+            {"BM": 64, "BN": 128, "BK": 32, "GROUP": 8}, num_warps=4, num_stages=2
+        ),
     ],
     key=["M", "N", "K", "AK", "BK_S"],
     strategy=["align32", "align32", "align32", "align32", "align32"],
@@ -416,7 +457,9 @@ def _fp32_mmac_addmm_shortk(
         else:
             bias_mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
             bias = tl.load(
-                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                Bias
+                + offs_m[:, None].to(tl.int64) * IM
+                + offs_n[None, :].to(tl.int64) * IN,
                 mask=bias_mask,
                 other=0.0,
             )
@@ -481,7 +524,9 @@ def _fp32_mmac_k32(
             val += bias[None, :] * BETA
         else:
             bias = tl.load(
-                Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+                Bias
+                + offs_m[:, None].to(tl.int64) * IM
+                + offs_n[None, :].to(tl.int64) * IN,
                 mask=out_mask,
                 other=0.0,
             )
@@ -529,8 +574,16 @@ def _fp32_mmac_splitk(
     k_start = sk * tiles_per_split * BK
     k_end = tl.minimum(K, (sk + 1) * tiles_per_split * BK)
 
-    a_ptrs = A + rm[:, None].to(tl.int64) * AM + (k_start + offs_k[None, :]).to(tl.int64) * AK
-    b_ptrs = B + (k_start + offs_k[:, None]).to(tl.int64) * BK_S + rn[None, :].to(tl.int64) * BN_S
+    a_ptrs = (
+        A
+        + rm[:, None].to(tl.int64) * AM
+        + (k_start + offs_k[None, :]).to(tl.int64) * AK
+    )
+    b_ptrs = (
+        B
+        + (k_start + offs_k[:, None]).to(tl.int64) * BK_S
+        + rn[None, :].to(tl.int64) * BN_S
+    )
 
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     for k0 in range(k_start, k_end, BK):
@@ -659,9 +712,9 @@ def _tall_gemv_n1(
         kk = k0 + offs_k
         km = kk < K
         bv = tl.load(B + kk.to(tl.int64) * BK_S, mask=km, other=0.0).to(tl.float32)
-        av = tl.load(a_base + kk[None, :], mask=mm[:, None] & km[None, :], other=0.0).to(
-            tl.float32
-        )
+        av = tl.load(
+            a_base + kk[None, :], mask=mm[:, None] & km[None, :], other=0.0
+        ).to(tl.float32)
         acc += tl.sum(av * bv[None, :], axis=1)
     val = acc * ALPHA
     if BETA != 0:
@@ -705,14 +758,24 @@ def _tall_gemm_narrow_n(
     for k0 in range(0, K, BK):
         kk = k0 + offs_k
         km = kk < K
-        a = tl.load(a_base + kk[None, :].to(tl.int64) * AK, mask=mm[:, None] & km[None, :], other=0.0)
-        b = tl.load(b_base + kk[:, None].to(tl.int64) * BK_S, mask=km[:, None] & nm[None, :], other=0.0)
+        a = tl.load(
+            a_base + kk[None, :].to(tl.int64) * AK,
+            mask=mm[:, None] & km[None, :],
+            other=0.0,
+        )
+        b = tl.load(
+            b_base + kk[:, None].to(tl.int64) * BK_S,
+            mask=km[:, None] & nm[None, :],
+            other=0.0,
+        )
         acc = tl.dot(a, b, acc, allow_tf32=False)
     val = acc * ALPHA
     out_mask = mm[:, None] & nm[None, :]
     if BETA != 0:
         bias = tl.load(
-            Bias + offs_m[:, None].to(tl.int64) * IM + offs_n[None, :].to(tl.int64) * IN,
+            Bias
+            + offs_m[:, None].to(tl.int64) * IM
+            + offs_n[None, :].to(tl.int64) * IN,
             mask=out_mask,
             other=0.0,
         ).to(tl.float32)
@@ -871,7 +934,13 @@ def _eligible(a, b, alpha=1, beta=1):
         return True
     if m <= 8 and n <= 256 and k <= 4096:
         return True
-    if a.dtype == torch.bfloat16 and m >= 1024 and n >= 256 and k >= 256 and is_hygon_mmac_arch():
+    if (
+        a.dtype == torch.bfloat16
+        and m >= 1024
+        and n >= 256
+        and k >= 256
+        and is_hygon_mmac_arch()
+    ):
         return True
     return False
 
@@ -972,7 +1041,9 @@ def _launch(bias, a, b, out, alpha, beta):
             return out
 
         # 4. Wide-K row-vector (M=1, K>=256) or N=1 large-K fallback
-        if a.dtype == torch.float32 and ((m == 1 and k >= 256) or (n == 1 and k >= 4096)):
+        if a.dtype == torch.float32 and (
+            (m == 1 and k >= 256) or (n == 1 and k >= 4096)
+        ):
             if use_fp32_row_vector(bias, a, b, out, alpha, beta):
                 _gemv[(triton.cdiv(n, 4),)](
                     a,
@@ -1091,8 +1162,7 @@ def _launch(bias, a, b, out, alpha, beta):
             bn_sk = 32 if n <= 64 else 64
             tiles_sk = triton.cdiv(m, bm_sk) * triton.cdiv(n, bn_sk)
             use_sk = (
-                (tiles_sk < 32 and k >= 256)
-                or (tiles_sk <= 52 and k >= 1024)
+                (tiles_sk < 32 and k >= 256) or (tiles_sk <= 52 and k >= 1024)
             ) and m * n <= 262144
             if use_sk:
                 split_k = min(8, max(2, triton.cdiv(128, max(1, tiles_sk))))
@@ -1101,7 +1171,9 @@ def _launch(bias, a, b, out, alpha, beta):
                 while split_k > 1 and triton.cdiv(k, 32) < split_k * 2:
                     split_k //= 2
                 if split_k >= 2:
-                    partial = torch.empty((split_k, m, n), dtype=torch.float32, device=a.device)
+                    partial = torch.empty(
+                        (split_k, m, n), dtype=torch.float32, device=a.device
+                    )
                     _fp32_mmac_splitk[(tiles_sk, split_k)](
                         a,
                         b,
@@ -1169,7 +1241,7 @@ def _launch(bias, a, b, out, alpha, beta):
 
             is_shortk = k < 256
             kern = _fp32_mmac_addmm_shortk if is_shortk else _fp32_mmac_addmm
-            even_k = (k % 32 == 0)
+            even_k = k % 32 == 0
             kern[_fp32_grid](
                 a,
                 b,
